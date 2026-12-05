@@ -2,7 +2,7 @@ package config
 
 import (
 	"fmt"
-	"io/ioutil"
+	"os"
 )
 
 type configValidator interface {
@@ -19,7 +19,7 @@ func NewConfigMgr(confVld configValidator) (*configMgr, error) {
 
 func (cm *configMgr) LoadConfig(configPath string) ([]byte, error) {
 	// Read the configuration file
-	configData, err := ioutil.ReadFile(configPath)
+	configData, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("error reading config file: %v", err)
 	}

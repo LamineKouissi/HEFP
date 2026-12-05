@@ -5,19 +5,25 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"log"
+	"fmt"
+	"net"
 	"net/http"
+	"time"
 )
 
+// HttpsConnector is the last stage of a filter chain: it sends the request to
+// the origin server and copies the origin's response into res.
 type HttpsConnector struct {
 	client *http.Client
 }
 
 func (usc *HttpsConnector) Process(ctx context.Context, req *http.Request, res *http.Response) error {
-	trgtRes, err := usc.client.Do(req)
+	if req == nil || res == nil {
+		return errors.New("HttpsConnector.Process: nil request or response")
+	}
+	trgtRes, err := usc.client.Do(req.WithContext(ctx))
 	if err != nil {
-		log.Fatal("Err: Faild to Fire Req to Target through: HttpsConnector.Process() : ", err)
-		return err
+		return fmt.Errorf("upstream request failed: %w", err)
 	}
 
 	*res = *trgtRes
@@ -25,25 +31,38 @@ func (usc *HttpsConnector) Process(ctx context.Context, req *http.Request, res *
 }
 
 func NewHttpsConnector() (*HttpsConnector, error) {
-
 	rootCertPool, err := x509.SystemCertPool()
 	if err != nil {
-		log.Fatalf("Failed to read system certificates: %v", err)
-		return nil, err
+		return nil, fmt.Errorf("read system certificates: %w", err)
 	}
-
 	if rootCertPool == nil {
-		log.Fatal("Failed to read system certificates: rootCertPool == nil")
-		return nil, errors.New("Failed to read system certificates: rootCertPool == nil")
-	}
-
-	tlsConfig := &tls.Config{
-		RootCAs: rootCertPool,
+		return nil, errors.New("read system certificates: rootCertPool == nil")
 	}
 
 	tr := &http.Transport{
-		TLSClientConfig: tlsConfig,
+		// The proxy itself never goes through another proxy, whatever the
+		// environment says.
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig: &tls.Config{
+			RootCAs:    rootCertPool,
+			MinVersion: tls.VersionTLS12,
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   32,
 	}
 
-	return &HttpsConnector{client: &http.Client{Transport: tr}}, nil
+	client := &http.Client{
+		Transport: tr,
+		// A proxy relays redirects to the client; it does not follow them.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return &HttpsConnector{client: client}, nil
 }

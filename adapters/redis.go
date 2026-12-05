@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
-	"log"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/LamineKouissi/HEFP/filters"
@@ -21,15 +21,24 @@ type redisCacheAdapter struct {
 	client *redis.Client
 }
 
+// NewRedisCacheAdapter returns a cache backed by the Redis server at addr.
+// DBnum is the logical database number; an empty string means database 0.
 func NewRedisCacheAdapter(addr, usr, pass, DBnum string) (*redisCacheAdapter, error) {
-	redisUrl := fmt.Sprintf("redis://%s:%s@%s/%s", usr, pass, addr, DBnum)
-	opt, err := redis.ParseURL(redisUrl)
-	if err != nil {
-		return nil, err
+	if addr == "" {
+		return nil, errors.New("redis address is empty")
 	}
-	cl := redis.NewClient(opt)
+	db := 0
+	if DBnum != "" {
+		n, err := strconv.Atoi(DBnum)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid redis database number %q", DBnum)
+		}
+		db = n
+	}
+	cl := redis.NewClient(&redis.Options{Addr: addr, Username: usr, Password: pass, DB: db})
 	return &redisCacheAdapter{client: cl}, nil
 }
+
 func (r *redisCacheAdapter) GetClient() (*redis.Client, error) {
 	return r.client, nil
 }
@@ -50,87 +59,88 @@ type cacheHttpResponse struct {
 	Body       []byte `redis:"body"`
 }
 
+// Get returns the stored response for req, or filters.ErrCacheMiss when
+// there is none.
 func (r *redisCacheAdapter) Get(ctx context.Context, req *http.Request) (*http.Response, error) {
-
 	k, err := r.getKey(req)
 	if err != nil {
-		log.Println("err : redisCacheAdapter.Get(){getKey()} : ", err)
 		return nil, err
 	}
-	var cachedRes cacheHttpResponse
-	err = r.client.HGetAll(ctx, k).Scan(&cachedRes)
-	fmt.Println("cachedRes : ", cachedRes)
 
-	if err != nil {
-		log.Println("err : redisCacheAdapter.Get(){r.client.HGetAll(ctx, k).Scan()} : ", err)
-		switch {
-		case err == redis.Nil:
+	var cachedRes cacheHttpResponse
+	if err := r.client.HGetAll(ctx, k).Scan(&cachedRes); err != nil {
+		if errors.Is(err, redis.Nil) {
 			return nil, filters.ErrCacheMiss{Msg: "key does not exist"}
-		default:
-			return nil, errors.Join(errors.New("redis Get() failed"), err)
 		}
+		return nil, errors.Join(errors.New("redis Get() failed"), err)
 	}
+
+	// HGETALL on a missing key returns an empty hash, not an error.
 	isEmpty, err := util.IsStructEmpty(cachedRes)
 	if err != nil {
-		log.Println("err : redisCacheAdapter.Get(){IsStructEmpty(cachedRes)} : ", err)
 		return nil, err
 	}
 	if isEmpty {
-		log.Println("err : redisCacheAdapter.Get(){r.client.HGetAll(ctx, k).Scan()} : ", "Empty cachedRes")
 		return nil, filters.ErrCacheMiss{Msg: "key does not exist"}
 	}
 
-	// Parse the JSON header
-	httpHeader, err := JSONToHeader(cachedRes.HeaderJSON)
-	if err != nil {
-		log.Println("err : redisCacheAdapter.Get(){JSONToHeader()} : ", err)
-		return nil, err
-	}
-
-	res := &http.Response{
-		Status:     cachedRes.Status,
-		StatusCode: cachedRes.StatusCode,
-		Header:     httpHeader,
-		Body:       ioutil.NopCloser(bytes.NewBuffer([]byte(cachedRes.Body))),
-		Proto:      cachedRes.Proto,
-		ProtoMajor: cachedRes.ProtoMajor,
-		ProtoMinor: cachedRes.ProtoMinor,
-	}
-
-	return res, nil
+	return r.getHttpRes(cachedRes)
 }
 
+// Set stores res under the key derived from req. With expr == 0 the lifetime
+// comes from the response's own caching headers; a response that may not be
+// stored, or is already stale, is skipped without error.
 func (r *redisCacheAdapter) Set(ctx context.Context, req *http.Request, res *http.Response, expr time.Duration) error {
+	if res == nil {
+		return errors.New("Set(*http.Response = nil)")
+	}
 	k, err := r.getKey(req)
 	if err != nil {
-		log.Println("err : redisCacheAdapter.Set(...){getKey(...)} : ", err)
 		return err
 	}
-	fmt.Println("key : ", k)
+
 	if expr == 0 {
 		expr, err = r.getExprDur(res)
-		if err != nil || expr <= 0 {
-			expr = time.Duration(5 * time.Minute)
+		if err != nil {
+			return err
 		}
 	}
-	fmt.Println("Experation : ", expr)
+	if expr <= 0 {
+		return nil
+	}
+
 	cacheHttpRes, err := r.getCacheHttpRes(res)
 	if err != nil {
-		log.Println("err : redisCacheAdapter.Set(...){r.getValue(...)} : ", err)
 		return err
 	}
-	r.client.Expire(ctx, k, expr)
-	err = r.client.HSet(ctx, k, cacheHttpRes).Err()
 
+	// The three commands run as one transaction: the old entry is dropped so
+	// no stale field survives, and the expiry is set after the hash exists.
+	// EXPIRE on a key that does not exist yet is a no-op, which would leave
+	// the entry in the cache for ever.
+	_, err = r.client.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.Del(ctx, k)
+		p.HSet(ctx, k, cacheHttpRes)
+		p.Expire(ctx, k, expr)
+		return nil
+	})
 	if err != nil {
-		log.Println("err : redisCacheAdapter.Set(...){r.client.HSet(...).Err()} : ", err)
 		return errors.Join(errors.New("redis Set(...) failed"), err)
 	}
 	return nil
 }
 
+// Delete removes the stored response for req. Deleting a missing key is not
+// an error.
 func (r *redisCacheAdapter) Delete(ctx context.Context, req *http.Request) error {
-	return errors.New("redisCacheAdapter.Delete() : no implementation")
+	k, err := r.getKey(req)
+	if err != nil {
+		return err
+	}
+	if err := r.client.Del(ctx, k).Err(); err != nil {
+		return errors.Join(errors.New("redis Delete() failed"), err)
+	}
+	return nil
 }
 
 func (cm *redisCacheAdapter) getKey(req *http.Request) (string, error) {
@@ -142,13 +152,17 @@ func (cm *redisCacheAdapter) getKey(req *http.Request) (string, error) {
 }
 
 func (cm *redisCacheAdapter) getCacheHttpRes(res *http.Response) (*cacheHttpResponse, error) {
-	// Read the response body
-	body, err := ioutil.ReadAll(res.Body)
-	if err != nil {
-		return nil, err
+	var body []byte
+	if res.Body != nil {
+		b, err := io.ReadAll(res.Body)
+		if err != nil {
+			return nil, err
+		}
+		res.Body.Close()
+		body = b
 	}
 	// Reset the response body so it can be read again
-	res.Body = ioutil.NopCloser(bytes.NewBuffer(body))
+	res.Body = io.NopCloser(bytes.NewReader(body))
 	jsonFormatHeader, err := headerToJSON(res.Header)
 	if err != nil {
 		return nil, err
@@ -188,12 +202,20 @@ func headerToJSON(header http.Header) (string, error) {
 	return string(jsonBytes), nil
 }
 
+// getExprDur returns how long res may be kept. Zero means "do not store".
 func (cm *redisCacheAdapter) getExprDur(res *http.Response) (time.Duration, error) {
+	if res == nil {
+		return 0, errors.New("getExprDur(*http.Response = nil)")
+	}
+
 	// Check for Cache-Control header
 	cacheControl := res.Header.Get("Cache-Control")
 	if cacheControl != "" {
-		if cacheControl == "no-store" {
-			return 0, nil // Do not cache
+		for _, d := range strings.Split(cacheControl, ",") {
+			switch strings.ToLower(strings.TrimSpace(d)) {
+			case "no-store", "private", "no-cache", "max-age=0":
+				return 0, nil // Do not cache
+			}
 		}
 		if maxAge := cm.extractMaxAge(cacheControl); maxAge > 0 {
 			return time.Duration(maxAge) * time.Second, nil
@@ -203,7 +225,11 @@ func (cm *redisCacheAdapter) getExprDur(res *http.Response) (time.Duration, erro
 	// Check for Expires header
 	expires := res.Header.Get("Expires")
 	if expires != "" {
-		expiresTime, err := time.Parse(time.RFC1123, expires)
+		expiresTime, err := http.ParseTime(expires)
+		if err != nil {
+			// Be lenient with senders that name a zone other than GMT.
+			expiresTime, err = time.Parse(time.RFC1123, expires)
+		}
 		if err == nil {
 			return time.Until(expiresTime), nil
 		}
@@ -237,13 +263,14 @@ func (cm *redisCacheAdapter) getHttpRes(cacheHttpRes cacheHttpResponse) (*http.R
 	}
 
 	return &http.Response{
-		Status:     cacheHttpRes.Status,
-		StatusCode: cacheHttpRes.StatusCode,
-		Header:     header,
-		Body:       ioutil.NopCloser(bytes.NewBuffer([]byte(cacheHttpRes.Body))),
-		Proto:      cacheHttpRes.Proto,
-		ProtoMajor: cacheHttpRes.ProtoMajor,
-		ProtoMinor: cacheHttpRes.ProtoMinor,
+		Status:        cacheHttpRes.Status,
+		StatusCode:    cacheHttpRes.StatusCode,
+		Header:        header,
+		Body:          io.NopCloser(bytes.NewReader(cacheHttpRes.Body)),
+		Proto:         cacheHttpRes.Proto,
+		ProtoMajor:    cacheHttpRes.ProtoMajor,
+		ProtoMinor:    cacheHttpRes.ProtoMinor,
+		ContentLength: int64(len(cacheHttpRes.Body)),
 	}, nil
 }
 
