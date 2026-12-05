@@ -5,18 +5,27 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/LamineKouissi/HEFP/filters"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redismock/v9"
 	"github.com/stretchr/testify/assert"
 )
 
+// newTestAdapter returns an adapter connected to an in-process Redis, so the
+// tests need no external server and never share state.
+func newTestAdapter(t *testing.T) (*redisCacheAdapter, error) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	return NewRedisCacheAdapter(mr.Addr(), "", "", "0")
+}
+
 func TestNewRedisCacheAdapter(t *testing.T) {
-	rd, err := NewRedisCacheAdapter("localhost:6379", "", "", "0")
+	rd, err := newTestAdapter(t)
 	assert.NoError(t, err)
 	assert.NotEmpty(t, rd)
 
@@ -33,7 +42,7 @@ func TestNewRedisCacheAdapter(t *testing.T) {
 
 func TestRedisCacheAdapterGet(t *testing.T) {
 
-	adapter, err := NewRedisCacheAdapter("localhost:6379", "", "", "0")
+	adapter, err := newTestAdapter(t)
 	assert.NoError(t, err)
 	ctx := context.Background()
 
@@ -50,10 +59,25 @@ func TestRedisCacheAdapterGet(t *testing.T) {
 			ProtoMinor: 1,
 		}
 
+		// Store the response first; the test owns its own data.
+		stored := &http.Response{
+			Status:        cachedRes.Status,
+			StatusCode:    cachedRes.StatusCode,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          io.NopCloser(bytes.NewReader(cachedRes.Body)),
+			Proto:         cachedRes.Proto,
+			ProtoMajor:    cachedRes.ProtoMajor,
+			ProtoMinor:    cachedRes.ProtoMinor,
+			ContentLength: int64(len(cachedRes.Body)),
+		}
+		assert.NoError(t, adapter.Set(ctx, req, stored, 0))
+
 		res, err := adapter.Get(ctx, req)
 
 		assert.NoError(t, err)
-		assert.NotNil(t, res)
+		if !assert.NotNil(t, res) {
+			return
+		}
 		assert.Equal(t, cachedRes.Status, res.Status)
 		assert.Equal(t, cachedRes.StatusCode, res.StatusCode)
 		assert.Equal(t, "application/json", res.Header.Get("Content-Type"))
@@ -128,7 +152,7 @@ func TestRedisCacheAdapterGet(t *testing.T) {
 }
 
 func TestRedisCacheAdapterSet(t *testing.T) {
-	adapter, err := NewRedisCacheAdapter("localhost:6379", "", "", "0")
+	adapter, err := newTestAdapter(t)
 	assert.NoError(t, err)
 	ctx := context.Background()
 
@@ -145,7 +169,7 @@ func TestRedisCacheAdapterSet(t *testing.T) {
 				Status:     "200 OK",
 				StatusCode: 200,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       ioutil.NopCloser(bytes.NewBufferString(`{"message":"Hello, World!"}`)),
+				Body:       io.NopCloser(bytes.NewBufferString(`{"message":"Hello, World!"}`)),
 				Proto:      "HTTP/1.1",
 				ProtoMajor: 1,
 				ProtoMinor: 1,
@@ -160,7 +184,7 @@ func TestRedisCacheAdapterSet(t *testing.T) {
 				Status:     "200 OK",
 				StatusCode: 200,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       ioutil.NopCloser(bytes.NewBufferString(`{"message":"Hello, World!"}`)),
+				Body:       io.NopCloser(bytes.NewBufferString(`{"message":"Hello, World!"}`)),
 				Proto:      "HTTP/1.1",
 				ProtoMajor: 1,
 				ProtoMinor: 1,
@@ -185,7 +209,7 @@ func TestRedisCacheAdapterSet(t *testing.T) {
 					"X-Request-ID":    []string{"123456"},
 					"X-Response-Time": []string{"100ms"},
 				},
-				Body:       ioutil.NopCloser(bytes.NewBufferString(`{"data":"Some data"}`)),
+				Body:       io.NopCloser(bytes.NewBufferString(`{"data":"Some data"}`)),
 				Proto:      "HTTP/2.0",
 				ProtoMajor: 2,
 				ProtoMinor: 0,
@@ -218,7 +242,7 @@ func TestRedisCacheAdapterSet(t *testing.T) {
 
 func TestRedisSet(t *testing.T) {
 
-	adapter, err := NewRedisCacheAdapter("localhost:6379", "", "", "0")
+	adapter, err := newTestAdapter(t)
 	assert.NoError(t, err)
 	ctx := context.Background()
 
@@ -226,7 +250,7 @@ func TestRedisSet(t *testing.T) {
 		Status:     "200 OK",
 		StatusCode: 200,
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body:       ioutil.NopCloser(bytes.NewBufferString(`{"message":"Hello, World!"}`)),
+		Body:       io.NopCloser(bytes.NewBufferString(`{"message":"Hello, World!"}`)),
 		Proto:      "HTTP/1.1",
 		ProtoMajor: 1,
 		ProtoMinor: 1,
@@ -251,7 +275,7 @@ func TestGetCacheHttpRes(t *testing.T) {
 				Status:     "200 OK",
 				StatusCode: 200,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       ioutil.NopCloser(bytes.NewBufferString(`{"message":"Hello, World!"}`)),
+				Body:       io.NopCloser(bytes.NewBufferString(`{"message":"Hello, World!"}`)),
 				Proto:      "HTTP/1.1",
 				ProtoMajor: 1,
 				ProtoMinor: 1,
@@ -277,7 +301,7 @@ func TestGetCacheHttpRes(t *testing.T) {
 					"X-Request-ID":    []string{"123456"},
 					"X-Response-Time": []string{"100ms"},
 				},
-				Body:       ioutil.NopCloser(bytes.NewBufferString(`{"data":"Some data"}`)),
+				Body:       io.NopCloser(bytes.NewBufferString(`{"data":"Some data"}`)),
 				Proto:      "HTTP/2.0",
 				ProtoMajor: 2,
 				ProtoMinor: 0,
@@ -299,7 +323,7 @@ func TestGetCacheHttpRes(t *testing.T) {
 				Status:     "204 No Content",
 				StatusCode: 204,
 				Header:     http.Header{"Content-Length": []string{"0"}},
-				Body:       ioutil.NopCloser(bytes.NewBufferString("")),
+				Body:       io.NopCloser(bytes.NewBufferString("")),
 				Proto:      "HTTP/1.1",
 				ProtoMajor: 1,
 				ProtoMinor: 1,
@@ -344,7 +368,7 @@ func TestGetCacheHttpRes(t *testing.T) {
 				assert.Equal(t, expectedHeader, resultHeader)
 
 				// Verify that the original response body can still be read
-				bodyBytes, err := ioutil.ReadAll(tt.inputResponse.Body)
+				bodyBytes, err := io.ReadAll(tt.inputResponse.Body)
 				assert.NoError(t, err)
 				assert.Equal(t, tt.expectedOutput.Body, bodyBytes)
 			}
@@ -474,7 +498,7 @@ func TestHeaderToJSON(t *testing.T) {
 }
 
 func TestRedisCacheAdapter_GetClient(t *testing.T) {
-	rdAdapter, _ := NewRedisCacheAdapter("localhost:6379", "", "", "0")
+	rdAdapter, _ := newTestAdapter(t)
 	client, err := rdAdapter.GetClient()
 	assert.NoError(t, err)
 	assert.NotNil(t, client)

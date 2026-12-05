@@ -81,8 +81,10 @@ func TestCacheMgrFilterProcess(t *testing.T) {
 					return errors.New("Next filter error")
 				}
 			},
-			expectedErr:    errors.New("Next filter error"),
-			expectedStatus: http.StatusInternalServerError, // Default status
+			expectedErr: errors.New("Next filter error"),
+			// The filter reports the error and leaves the response alone;
+			// the route is what turns a failed chain into a 502.
+			expectedStatus: http.StatusOK,
 		},
 		{
 			name: "Cache miss, next filter succeeds, set fails",
