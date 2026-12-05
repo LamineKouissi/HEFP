@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	config "github.com/LamineKouissi/LHP/config"
+	config "github.com/LamineKouissi/HEFP/config"
 	"github.com/xeipuuv/gojsonschema"
 )
 

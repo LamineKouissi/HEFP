@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/LamineKouissi/LHP/routers/routes"
-	"github.com/LamineKouissi/LHP/util"
+	"github.com/LamineKouissi/HEFP/routers/routes"
+	"github.com/LamineKouissi/HEFP/util"
 )
 
 type ForwardProxyRouter struct {

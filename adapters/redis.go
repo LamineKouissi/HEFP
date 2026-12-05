@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/LamineKouissi/LHP/filters"
-	"github.com/LamineKouissi/LHP/util"
+	"github.com/LamineKouissi/HEFP/filters"
+	"github.com/LamineKouissi/HEFP/util"
 	"github.com/redis/go-redis/v9"
 )
 

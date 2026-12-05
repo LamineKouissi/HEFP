@@ -1,4 +1,4 @@
-module github.com/LamineKouissi/LHP
+module github.com/LamineKouissi/HEFP
 
 go 1.20
 

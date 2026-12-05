@@ -5,12 +5,12 @@ import (
 	"log"
 	"os"
 
-	"github.com/LamineKouissi/LHP/adapters"
-	"github.com/LamineKouissi/LHP/filters"
-	"github.com/LamineKouissi/LHP/filters/connectors"
-	"github.com/LamineKouissi/LHP/listeners"
-	"github.com/LamineKouissi/LHP/routers"
-	"github.com/LamineKouissi/LHP/routers/routes"
+	"github.com/LamineKouissi/HEFP/adapters"
+	"github.com/LamineKouissi/HEFP/filters"
+	"github.com/LamineKouissi/HEFP/filters/connectors"
+	"github.com/LamineKouissi/HEFP/listeners"
+	"github.com/LamineKouissi/HEFP/routers"
+	"github.com/LamineKouissi/HEFP/routers/routes"
 )
 
 var (
