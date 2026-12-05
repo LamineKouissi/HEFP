@@ -1,21 +1,20 @@
-write unitTests for the remaining Filters and Adapters, ...
-load redis options from .env file
-load Tls server.cert & key.cert file paths from .env file
-build loggerFilter
-write docs
-build CI pipline
-build authFilter
-build metricesFilter
-build config_mgr
+todo:
+build authFilter (access control: today anyone who can reach the proxy can use it)
+build metricsFilter (Prometheus counters and latency histograms per route)
+build loggerFilter (structured request log)
+wire config_mgr: build routes and filter chains from the JSON config file
+build upstream proxy connector
+cache: revalidation (ETag, If-Modified-Since), Age header, Vary-aware keys
+unit tests for the connector, the listener and the JSON config validator
 
 
 done : load Tls server.cert & key.cert file paths from env [TLS_SERVER, TLS_KEY]
+done : load redis options from env [REDIS_ADDR, REDIS_USER, REDIS_PASSWORD, REDIS_DB]
 done : write unitTests for the cacheFilter
-done : write unitTests for the redisCacheAdapter
+done : write unitTests for the redisCacheAdapter (miniredis, no Redis server needed)
 done : write unitTests for the util.IsStructEmpty()
 done : write unitTests for the HttpMsgTransformerFilter
-
-
-
-
-
+done : end-to-end tests for the proxy (HTTP, cache, CONNECT tunnel, failure paths)
+done : write docs (README)
+done : build CI pipeline (GitHub Actions: gofmt, go vet, go test -race)
+done : graceful shutdown

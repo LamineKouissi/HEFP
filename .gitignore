@@ -20,3 +20,14 @@
 # Go workspace file
 go.work
 go.work.sum
+
+# Local settings and TLS material
+.env
+*.pem
+*.crt
+*.key
+
+# Build output
+/bin/
+/HEFP
+coverage.out
