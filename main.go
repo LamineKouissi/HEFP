@@ -2,8 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/LamineKouissi/HEFP/adapters"
 	"github.com/LamineKouissi/HEFP/filters"
@@ -13,79 +18,122 @@ import (
 	"github.com/LamineKouissi/HEFP/routers/routes"
 )
 
-var (
-	httpFilterChaine    filters.Filter
-	httpFilterChaineErr error
-	httpRoute           *routes.HttpRoute
-	httpsRoute          *routes.HttpsRoute
-	mainHttpRouter      *routers.ForwardProxyRouter
-)
+const shutdownTimeout = 15 * time.Second
 
-func getEnv(key string) string {
-	value := os.Getenv(key)
-	if value == "" {
-		log.Fatalf("%v env variable does not exist", key)
-	}
-	return value
+// settings holds everything the proxy reads from the environment.
+type settings struct {
+	listenAddr    string
+	tlsCertFile   string
+	tlsKeyFile    string
+	redisAddr     string
+	redisUser     string
+	redisPassword string
+	redisDB       string
 }
 
-func init() {
-	//test httpFilterChaine : cacheFilter(imp : HasNextFilter & Filter ) > transformerFilter(imp : HasNextFilter & Filter ) > httpsCnx(imp : Filter )
-	cnx := context.Background()
-	httpsCnxFilter, err := connectors.NewHttpsConnector()
+func loadSettings() (settings, error) {
+	s := settings{
+		listenAddr:    envOr("LISTEN_ADDR", ":7000"),
+		tlsCertFile:   os.Getenv("TLS_SERVER"),
+		tlsKeyFile:    os.Getenv("TLS_KEY"),
+		redisAddr:     envOr("REDIS_ADDR", "localhost:6379"),
+		redisUser:     os.Getenv("REDIS_USER"),
+		redisPassword: os.Getenv("REDIS_PASSWORD"),
+		redisDB:       envOr("REDIS_DB", "0"),
+	}
+	if (s.tlsCertFile == "") != (s.tlsKeyFile == "") {
+		return s, errors.New("set both TLS_SERVER and TLS_KEY to serve TLS, or neither to serve plain HTTP")
+	}
+	return s, nil
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// newRouter builds the request pipeline:
+//
+//	cache filter -> message transformer -> upstream connector
+//
+// and puts it behind the router that separates CONNECT from other methods.
+func newRouter(ctx context.Context, cache filters.CacheService) (*routers.ForwardProxyRouter, error) {
+	connector, err := connectors.NewHttpsConnector()
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-
-	transformerFilter, err := filters.NewHttpMsgTransformerFilter(httpsCnxFilter)
+	transformer, err := filters.NewHttpMsgTransformerFilter(connector)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-
-	redisCacheAdapter, err := adapters.NewRedisCacheAdapter("localhost:6379", "", "", "0")
+	cacheFilter, err := filters.NewCacheMgrFilter(cache)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-
-	cacheFilter, err := filters.NewCacheMgrFilter(redisCacheAdapter)
+	chain, err := filters.ConstructFilterChain(ctx, []filters.HasNextFilter{cacheFilter, transformer}, connector)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
-	hasNextFilterChaine := []filters.HasNextFilter{cacheFilter, transformerFilter}
-
-	httpFilterChaine, httpFilterChaineErr = filters.ConstructFilterChain(cnx, hasNextFilterChaine, httpsCnxFilter)
-	if httpFilterChaineErr != nil {
-		log.Fatal(httpFilterChaineErr)
-	}
-
-	httpRoute, err = routes.NewHttpRoute(httpFilterChaine)
+	httpRoute, err := routes.NewHttpRoute(chain)
 	if err != nil {
-		panic(err)
+		return nil, err
+	}
+	httpsRoute, err := routes.NewHttspRoute()
+	if err != nil {
+		return nil, err
+	}
+	return routers.NewForwardProxyRouter(*httpsRoute, *httpRoute)
+}
+
+func run() error {
+	// Cancelled on SIGINT or SIGTERM, which starts a graceful shutdown.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := loadSettings()
+	if err != nil {
+		return err
 	}
 
-	httpsRoute, err = routes.NewHttspRoute()
+	cache, err := adapters.NewRedisCacheAdapter(cfg.redisAddr, cfg.redisUser, cfg.redisPassword, cfg.redisDB)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("redis cache: %w", err)
 	}
-	mainHttpRouter, err = routers.NewForwardProxyRouter(*httpsRoute, *httpRoute)
+	router, err := newRouter(ctx, cache)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("build router: %w", err)
 	}
 
+	var listener *listeners.Listener
+	if cfg.tlsCertFile != "" {
+		listener, err = listeners.NewTLSListener(ctx, cfg.listenAddr, router, cfg.tlsCertFile, cfg.tlsKeyFile)
+	} else {
+		listener, err = listeners.NewListener(cfg.listenAddr, router)
+	}
+	if err != nil {
+		return fmt.Errorf("listener: %w", err)
+	}
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- listener.Listen() }()
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+	}
+
+	log.Printf("shutting down, waiting up to %s for in-flight requests", shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	return listener.Shutdown(shutdownCtx)
 }
 
 func main() {
-	//StartTLSServer()
-	address := ":7000"
-	ctx := context.Background()
-	tlsListener, err := listeners.NewTLSListener(ctx, address, mainHttpRouter, getEnv("TLS_SERVER"), getEnv("TLS_KEY"))
-	if err != nil {
-		panic(err)
+	if err := run(); err != nil {
+		log.Fatal(err)
 	}
-	err = tlsListener.Listen()
-	if err != nil {
-		panic(err)
-	}
-
 }

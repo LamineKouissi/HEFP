@@ -3,7 +3,7 @@ package filters
 import (
 	"context"
 	"errors"
-	"log"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -28,33 +28,36 @@ func (hmt *HttpMsgTransformerFilter) SetNextFilter(nextF Filter) error {
 	return nil
 }
 
+// Process rewrites the client's request into the request the proxy sends
+// upstream, calls the next filter, then rewrites the upstream response into
+// the response the proxy returns to the client.
 func (hmt *HttpMsgTransformerFilter) Process(ctx context.Context, req *http.Request, res *http.Response) error {
-
 	req, err := hmt.transformReqFromSourceToTarget(req)
 	if err != nil {
-		log.Fatal("Err: Faild to Transform Req From Source To Target: ", err)
+		return fmt.Errorf("transform request: %w", err)
+	}
+
+	if err := hmt.nextFilter.Process(ctx, req, res); err != nil {
 		return err
 	}
 
-	hmt.nextFilter.Process(ctx, req, res)
-	if err != nil {
-		log.Fatal("Err: Faild to Call Process() on HttpMsgTransformer.nextFilter", err)
-		return err
+	if _, err := hmt.transformResFromTargetToSource(res); err != nil {
+		return fmt.Errorf("transform response: %w", err)
 	}
-
-	res, err = hmt.transformResFromTargetToSource(res)
-	if err != nil {
-		log.Fatal("Err: Faild to Transform Res From Target To Source: ", err)
-		return err
-	}
-
 	return nil
 }
 
 func (hmt *HttpMsgTransformerFilter) transformReqFromSourceToTarget(sourceReq *http.Request) (trgtReq *http.Request, trsfrmErr error) {
+	if sourceReq == nil {
+		return nil, errors.New("request is nil")
+	}
+	// An outgoing client request must not carry RequestURI.
 	sourceReq.RequestURI = ""
-	hmt.removeHopHeaders(sourceReq.Header)
+	// The headers named by Connection have to be removed before Connection
+	// itself is, otherwise there is nothing left to tell us which they were
+	// (RFC 9110, section 7.6.1).
 	hmt.removeConnectionHeaders(sourceReq.Header)
+	hmt.removeHopHeaders(sourceReq.Header)
 
 	if clientIP, _, err := net.SplitHostPort(sourceReq.RemoteAddr); err == nil {
 		hmt.appendHostToXForwardHeader(sourceReq.Header, clientIP)
@@ -64,8 +67,14 @@ func (hmt *HttpMsgTransformerFilter) transformReqFromSourceToTarget(sourceReq *h
 }
 
 func (hmt *HttpMsgTransformerFilter) transformResFromTargetToSource(targetRes *http.Response) (sourceRes *http.Response, trnsfrmError error) {
-	hmt.removeHopHeaders(targetRes.Header)
+	if targetRes == nil {
+		return nil, errors.New("response is nil")
+	}
+	if targetRes.Header == nil {
+		targetRes.Header = make(http.Header)
+	}
 	hmt.removeConnectionHeaders(targetRes.Header)
+	hmt.removeHopHeaders(targetRes.Header)
 	sourceRes = targetRes
 	return sourceRes, nil
 }
