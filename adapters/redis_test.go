@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LamineKouissi/LHP/filters"
+	"github.com/LamineKouissi/HEFP/filters"
 	"github.com/go-redis/redismock/v9"
 	"github.com/stretchr/testify/assert"
 )

@@ -7,7 +7,7 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/LamineKouissi/LHP/filters"
+	"github.com/LamineKouissi/HEFP/filters"
 )
 
 type HttpRoute struct {
